@@ -11,13 +11,19 @@
  * balls, or a flat forfeit for keeping a can you didn't earn. See
  * [ballAdjustment].
  *
+ * Doubles is scored on the SAME per-player scale as singles -- see
+ * [scoreDoublesMatch]. The two sides split one pot exactly as they would in
+ * singles, and then each winner is measured from their own rank against the
+ * team they beat, so a strong player carrying a weaker partner earns less than
+ * the partner does. Nobody's award is halved for having played doubles.
+ *
  * This module is the ONLY place points math lives, so the formula can be changed
  * in one file. `ladder.js` (standings) never computes points; it reads stored
  * tallies. Bump FORMULA_VERSION whenever the math changes, and stamp it onto each
  * scored match, so a future rescore can tell which rules produced which award.
  */
 
-const FORMULA_VERSION = 3;
+const FORMULA_VERSION = 4;
 
 /**
  * Tunables, kept as data rather than inline literals.
@@ -168,6 +174,133 @@ function scoreMatch({ winnerRank, loserRank, sets, balls = null, winnerId, loser
 }
 
 /**
+ * The rank a pair plays at: the mean of the two partners' ranks, rounded so the
+ * gap -- and therefore the adjustment built from it -- stays a whole number.
+ *
+ * @param {Array<number>} ranks
+ * @return {number}
+ */
+function teamRank(ranks) {
+    return Math.round(ranks.reduce((total, rank) => total + rank, 0) / ranks.length);
+}
+
+/**
+ * Who supplied the balls in a doubles match, worth a flat CONFIG.ballPoints.
+ *
+ * The same two questions as singles, asked of four players:
+ *   - both teams brought, winning team kept the new can -- square
+ *   - both teams brought, losing team kept it           -- EACH losing partner
+ *                                                          forfeits ballPoints
+ *   - one player brought them                           -- that player alone
+ *                                                          earns ballPoints
+ *
+ * The forfeit lands on both losers because a doubles player is scored on the
+ * singles scale throughout: the pair kept a can between them, and neither of
+ * them earned it.
+ *
+ * @param {object} args
+ * @param {{bothBrought?:boolean, winnerKeptNewCan?:boolean, broughtBy?:string}|null} args.balls
+ * @param {Array<string>} args.winnerIds
+ * @param {Array<string>} args.loserIds
+ * @return {Object<string, number>} Signed points to add, keyed by player id.
+ *         Players with nothing to add are absent.
+ */
+function doublesBallAdjustment({ balls, winnerIds, loserIds }) {
+    const adjustments = {};
+    if (balls == null) return adjustments;
+
+    if (balls.bothBrought === true) {
+        if (balls.winnerKeptNewCan === false) {
+            loserIds.forEach((id) => { adjustments[id] = -CONFIG.ballPoints; });
+        }
+        return adjustments;
+    }
+
+    if (balls.bothBrought === false) {
+        const players = [...winnerIds, ...loserIds];
+        if (players.includes(balls.broughtBy)) {
+            adjustments[balls.broughtBy] = CONFIG.ballPoints;
+        }
+    }
+
+    return adjustments;
+}
+
+/**
+ * Points for all four players of a confirmed doubles match.
+ *
+ * The two SIDES split the same pot a singles match splits: the losing pair earn
+ * their games (and tiebreak share) between them, the winning pair take the rest.
+ * That shared base is then what each individual player starts from -- it is not
+ * halved -- so a doubles win pays a winner the same order of points a singles
+ * win does, and is capped at the same ceiling.
+ *
+ * Rank distance is the part that separates partners. Each winner is measured
+ * from their OWN rank against [teamRank] of the pair they beat, using the same
+ * rates as singles: a winner ranked above that team forfeits points, one ranked
+ * below earns them. So the stronger half of a partnership takes less out of the
+ * win than the weaker half does. Losers keep their base with no adjustment,
+ * exactly as in singles.
+ *
+ * @param {object} match
+ * @param {Array<{id:string, rank:number}>} match.winners  The winning pair.
+ * @param {Array<{id:string, rank:number}>} match.losers   The losing pair.
+ * @param {Array<{winnerGames:number, loserGames:number, isTiebreak?:boolean}>} match.sets
+ *        Sets from the WINNING side's perspective.
+ * @param {object} [match.balls]  The reporter's ball answers -- see [doublesBallAdjustment].
+ * @return {{
+ *   players: Array<{playerId:string, won:boolean, base:number,
+ *                   distanceAdjustment:number, ballAdjustment:number, points:number}>,
+ *   winnerBase:number, loserBase:number, formulaVersion:number
+ * }}
+ */
+function scoreDoublesMatch({ winners, losers, sets, balls = null }) {
+    const loserBase = loserBasePoints(sets);
+    const winnerBase = CONFIG.pot - loserBase;
+    const losingTeamRank = teamRank(losers.map((player) => player.rank));
+
+    const ballPoints = doublesBallAdjustment({
+        balls,
+        winnerIds: winners.map((player) => player.id),
+        loserIds: losers.map((player) => player.id),
+    });
+
+    const players = [
+        ...winners.map((player) => {
+            const distanceAdjustment = rankDistanceAdjustment(player.rank, losingTeamRank);
+            const ballAdjustment = ballPoints[player.id] ?? 0;
+            return {
+                playerId: player.id,
+                won: true,
+                base: winnerBase,
+                distanceAdjustment,
+                ballAdjustment,
+                // Clamped like a singles win, with the balls award outside the
+                // clamp for the same reason -- see [scoreMatch].
+                points: clamp(
+                    winnerBase + distanceAdjustment,
+                    CONFIG.minWinnerAward,
+                    CONFIG.maxWinnerAward,
+                ) + ballAdjustment,
+            };
+        }),
+        ...losers.map((player) => {
+            const ballAdjustment = ballPoints[player.id] ?? 0;
+            return {
+                playerId: player.id,
+                won: false,
+                base: loserBase,
+                distanceAdjustment: 0,
+                ballAdjustment,
+                points: loserBase + ballAdjustment,
+            };
+        }),
+    ];
+
+    return { players, winnerBase, loserBase, formulaVersion: FORMULA_VERSION };
+}
+
+/**
  * A player's CURRENT borrowed points, given linear weekly decay.
  *
  * Borrowed points seed the ladder so similar players start near each other, then
@@ -194,8 +327,11 @@ module.exports = {
     FORMULA_VERSION,
     CONFIG,
     scoreMatch,
+    scoreDoublesMatch,
     loserBasePoints,
     rankDistanceAdjustment,
     ballAdjustment,
+    doublesBallAdjustment,
+    teamRank,
     currentBorrowedPoints,
 };

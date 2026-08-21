@@ -1,14 +1,22 @@
 const admin = require("firebase-admin");
 const ladder = require("./ladder.js");
+const utilities = require("./utilities.js");
 
 module.exports.reportLadderMatch = reportLadderMatch;
 module.exports.deleteLadderMatch = deleteLadderMatch;
 module.exports.disputeLadderMatch = disputeLadderMatch;
 module.exports.withdrawLadderMatch = withdrawLadderMatch;
+module.exports.setLadderMatchVideo = setLadderMatchVideo;
 module.exports.validateSets = validateSets;
 module.exports.summarizeSets = summarizeSets;
 module.exports.normalizeBalls = normalizeBalls;
 module.exports.normalizeVideoUrl = normalizeVideoUrl;
+module.exports.partnershipKey = partnershipKey;
+module.exports.partnershipsIn = partnershipsIn;
+module.exports.partnerRepeatLimit = partnerRepeatLimit;
+module.exports.singlesPairIn = singlesPairIn;
+module.exports.singlesPerOpponentLimit = singlesPerOpponentLimit;
+module.exports.ballPointsAllowed = ballPointsAllowed;
 
 // Realtime Database paths.
 const LADDER_MATCHES = "ladder_matches"; // ladder_matches/{groupId}/{seasonId}/{matchId}
@@ -18,6 +26,10 @@ const MEMBER_RANKINGS = "member_rankings"; // member_rankings/{groupId}/{firebas
 
 const MAX_SETS = 5;
 
+// How many times one pair may partner in a season when the season doesn't say.
+// Seasons created before doubles existed carry no limit of their own.
+const DEFAULT_MAX_PARTNER_REPEATS = 3;
+
 // Ladder play is switched on per group by us, at groups-v2/{groupId}/ladderEnabled.
 // A group can set a season up before then, but nothing may be written to the log
 // until the flag is flipped -- the app says the same on its Ladder tab.
@@ -26,17 +38,24 @@ const LADDER_DISABLED_ERROR =
 
 /**
  * POST /v1/reportLadderMatch
- * body: { id, groupId, seasonId, reportedBy, opponentId, sets, timestamp, balls, videoUrl }
+ * body: { id, groupId, seasonId, reportedBy, opponentId, partnerId,
+ *         opponentPartnerId, sets, timestamp, balls, videoUrl }
  *
  * Rejected outright unless the group's ladder has been switched on -- see
  * [ladderIsEnabled]. Every other write here is gated the same way.
+ *
+ * A match is doubles when it names both partners; singles otherwise. Doubles is
+ * off unless the season allows it, and a pair may only partner so many times in
+ * a season -- see [partnerRepeatLimit]. Singles has a limit of its own: the same
+ * two players may only meet so many times in a season, when the season sets one
+ * -- see [singlesPerOpponentLimit].
  *
  * Records a match and applies its points immediately -- no approval step. Because
  * standings are a pure replay of the match log (see ladder.js), "applying" a
  * match is just writing it: the next standings read scores it in context.
  *
  * Upsert keyed on `id`:
- *   - id absent/null -> create a new match (both players must be group members).
+ *   - id absent/null -> create a new match (every player must be a group member).
  *   - id present      -> edit that match's score. Only a participant or a group
  *                        admin may edit, and the score is re-validated. Every
  *                        later match is automatically re-scored on the next read.
@@ -45,6 +64,9 @@ async function reportLadderMatch(req, res) {
     const body = req.body || {};
     const { groupId, seasonId, reportedBy, opponentId, sets, timestamp } = body;
     const editingId = body.id ?? null;
+    const partnerId = emptyToNull(body.partnerId);
+    const opponentPartnerId = emptyToNull(body.opponentPartnerId);
+    const isDoubles = partnerId != null || opponentPartnerId != null;
 
     if (!groupId || !seasonId || !reportedBy || !opponentId) {
         res.status(400).send({ error: "A group, a ladder season, and both players are required to report a match." });
@@ -52,6 +74,18 @@ async function reportLadderMatch(req, res) {
     }
     if (reportedBy === opponentId) {
         res.status(400).send({ error: "You can't report a match against yourself." });
+        return;
+    }
+    if (isDoubles && (partnerId == null || opponentPartnerId == null)) {
+        res.status(400).send({ error: "A doubles match needs all four players." });
+        return;
+    }
+
+    const players = isDoubles
+        ? [reportedBy, partnerId, opponentId, opponentPartnerId]
+        : [reportedBy, opponentId];
+    if (new Set(players).size !== players.length) {
+        res.status(400).send({ error: "Each player can only appear once in a match." });
         return;
     }
 
@@ -67,7 +101,7 @@ async function reportLadderMatch(req, res) {
         return;
     }
 
-    const balls = normalizeBalls(body.balls, reportedBy, opponentId);
+    const balls = normalizeBalls(body.balls, players);
     if (balls.error != null) {
         res.status(400).send({ error: balls.error });
         return;
@@ -128,32 +162,82 @@ async function reportLadderMatch(req, res) {
                 res.status(400).send({ error: "That ladder season has ended." });
                 return;
             }
+            // Doubles is a season setting: a season that didn't opt in only
+            // takes singles, and one created before doubles existed never did.
+            if (isDoubles && currentSeason.allowDoubles !== true) {
+                res.status(400).send({ error: "This ladder season doesn't allow doubles matches." });
+                return;
+            }
 
-            const [reporterIsMember, opponentIsMember, opponentSuspended] = await Promise.all([
-                isGroupMember(reportedBy, groupId),
-                isGroupMember(opponentId, groupId),
-                isSuspended(opponentId, groupId),
-            ]);
-            if (!reporterIsMember) {
+            if (!await isGroupMember(reportedBy, groupId)) {
                 res.status(403).send({ error: "You're not a member of that group." });
                 return;
             }
-            if (!opponentIsMember) {
-                res.status(400).send({ error: "Your opponent isn't a member of that group." });
-                return;
-            }
-            // A suspended player can't appear in a result at all, so a new match
-            // can't be reported against one.
-            if (opponentSuspended) {
-                res.status(400).send({ error: "Your opponent's account is inactive in this group, so you can't report a match against them." });
-                return;
+            // Everyone else in the match has to be a member in good standing --
+            // a suspended player can't appear in a result at all.
+            const others = players.filter((playerId) => playerId !== reportedBy);
+            for (const playerId of others) {
+                const [isMember, suspended] = await Promise.all([
+                    isGroupMember(playerId, groupId),
+                    isSuspended(playerId, groupId),
+                ]);
+                const who = await playerName(playerId);
+                if (!isMember) {
+                    res.status(400).send({ error: `${who} isn't a member of that group.` });
+                    return;
+                }
+                if (suspended) {
+                    res.status(400).send({ error: `${who}'s account is inactive in this group, so you can't report a match with them.` });
+                    return;
+                }
             }
 
             ref = seasonRef.push();
         }
 
-        const winnerId = summary.winnerIsReporter ? reportedBy : opponentId;
-        const loserId = summary.winnerIsReporter ? opponentId : reportedBy;
+        if (isDoubles) {
+            const limitError = await partnershipLimitError({
+                groupId,
+                seasonId,
+                group,
+                reportedBy,
+                pairs: [[reportedBy, partnerId], [opponentId, opponentPartnerId]],
+                excludeMatchId: editingId,
+            });
+            if (limitError != null) {
+                res.status(400).send({ error: limitError });
+                return;
+            }
+        } else {
+            const limitError = await singlesLimitError({
+                groupId,
+                seasonId,
+                group,
+                reportedBy,
+                opponentId,
+                excludeMatchId: editingId,
+            });
+            if (limitError != null) {
+                res.status(400).send({ error: limitError });
+                return;
+            }
+        }
+
+        // A season that doesn't pay for balls stores no ball answers, so an old
+        // or hand-rolled client can't earn an award the group switched off. The
+        // matches already logged keep theirs -- the setting applies to what is
+        // reported from here on.
+        const season = await ladder.resolveSeason(groupId, seasonId, group);
+        const ballsValue = ballPointsAllowed(season) ? balls.value : null;
+
+        // Sides, not individuals: the scorer treats a singles match as a pair of
+        // one-player teams, so the same two fields describe both kinds.
+        const reporterSide = isDoubles ? [reportedBy, partnerId] : [reportedBy];
+        const opposingSide = isDoubles ? [opponentId, opponentPartnerId] : [opponentId];
+        const winnerIds = summary.winnerIsReporter ? reporterSide : opposingSide;
+        const loserIds = summary.winnerIsReporter ? opposingSide : reporterSide;
+        const winnerId = winnerIds[0];
+        const loserId = loserIds[0];
 
         const match = {
             id: ref.key,
@@ -161,13 +245,21 @@ async function reportLadderMatch(req, res) {
             seasonId,
             reportedBy,
             opponentId,
+            // Null on a singles match, which is what makes it a singles match.
+            partnerId,
+            opponentPartnerId,
             sets: summary.sets,
             // Who brought the balls, worth a few points either way at scoring
-            // time. Null on a client that doesn't ask the question yet.
-            balls: balls.value,
+            // time. Null on a client that doesn't ask the question yet, and on
+            // a season that doesn't pay for them.
+            balls: ballsValue,
             // Optional link to a recording, shown on the result. Worth no
             // points; null when the reporter didn't offer one.
             videoUrl: videoUrl.value,
+            // Every player on each side, which is what the replay scores from.
+            // The singular fields stay for anything written before doubles.
+            winnerIds,
+            loserIds,
             winnerId,
             loserId,
             reporterSetsWon: summary.reporterSets,
@@ -296,8 +388,8 @@ async function disputeLadderMatch(req, res) {
         }
 
         const { ref, seasonId, match } = found;
-        // Only a player in the match may contest it.
-        if (disputedBy !== match.reportedBy && disputedBy !== match.opponentId) {
+        // Only a player in the match may contest it -- all four of them in doubles.
+        if (!isParticipant(match, disputedBy)) {
             res.status(403).send({ error: "Only a player in this match can contest it." });
             return;
         }
@@ -381,6 +473,74 @@ async function withdrawLadderMatch(req, res) {
 }
 
 /**
+ * POST /v1/setLadderMatchVideo
+ * body: { matchId, groupId, userId, videoUrl }
+ *
+ * Attaches a recording to a match that's already in the log, or replaces the
+ * link on one that has one. An empty or absent videoUrl takes the link off.
+ *
+ * Deliberately a patch of the one field rather than an edit through
+ * reportLadderMatch: a video is worth no points, so nothing about the result
+ * should move because someone linked a clip -- the score, the contestation and
+ * reportedAt all stay as they were, and the standings don't need replaying.
+ */
+async function setLadderMatchVideo(req, res) {
+    const body = req.body || {};
+    const { groupId, matchId, userId } = body;
+
+    if (!groupId || !matchId || !userId) {
+        res.status(400).send({ error: "A group, a match, and who's adding the video are all required." });
+        return;
+    }
+
+    const videoUrl = normalizeVideoUrl(body.videoUrl);
+    if (videoUrl.error != null) {
+        res.status(400).send({ error: videoUrl.error });
+        return;
+    }
+
+    try {
+        const group = await fetchGroup(groupId);
+        if (!ladderIsEnabled(group)) {
+            res.status(403).send({ error: LADDER_DISABLED_ERROR });
+            return;
+        }
+
+        if (await isSuspended(userId, groupId)) {
+            res.status(403).send({ error: "Your account is inactive in this group, so you can't change ladder matches." });
+            return;
+        }
+
+        const found = await findMatch(groupId, matchId);
+        if (found == null) {
+            res.status(404).send({ error: "We couldn't find that match." });
+            return;
+        }
+
+        const { ref, match } = found;
+        // The same rule as editing the score: a player in the match, or an admin.
+        if (!canManage(match, userId, group)) {
+            res.status(403).send({ error: "Only a player in this match or a group admin can add a video to it." });
+            return;
+        }
+
+        await ref.child("videoUrl").set(videoUrl.value);
+        await ref.child("updatedAt").set(Date.now());
+
+        res.status(200).send({
+            data: {
+                result: videoUrl.value == null ? "cleared" : "updated",
+                matchId,
+                videoUrl: videoUrl.value,
+            },
+        });
+    } catch (e) {
+        console.error("setLadderMatchVideo error", e);
+        res.status(500).send({ error: "We couldn't save that video link. Please try again." });
+    }
+}
+
+/**
  * Finds a match by id without knowing its season, by scanning the group's
  * seasons. Returns { ref, seasonId, match }, or null when there's no such match.
  * The dispute/withdraw endpoints take only a matchId, so this locates it.
@@ -401,11 +561,177 @@ async function findMatch(groupId, matchId) {
 }
 
 /**
- * Who may edit or delete a match: either player in it, or a group admin.
+ * Everyone who played in a stored match: two players, or four in doubles.
+ */
+function participantsOf(match) {
+    return [match.reportedBy, match.opponentId, match.partnerId, match.opponentPartnerId]
+        .filter((playerId) => playerId != null);
+}
+
+function isParticipant(match, userId) {
+    return participantsOf(match).includes(userId);
+}
+
+/**
+ * Who may edit or delete a match: any player in it, or a group admin.
  */
 function canManage(match, userId, group) {
-    if (userId === match.reportedBy || userId === match.opponentId) return true;
+    if (isParticipant(match, userId)) return true;
     return isAdmin(group, userId);
+}
+
+/**
+ * A blank string is the app saying "no partner", not a player id.
+ */
+function emptyToNull(value) {
+    return typeof value === "string" && value.trim() !== "" ? value : null;
+}
+
+/**
+ * A player's display name for an error message, e.g. "Sue C.". Falls back to
+ * something readable rather than an id when the user record is gone.
+ */
+async function playerName(playerId) {
+    const snap = await admin.database().ref(USERS).child(playerId).child("name").get();
+    const fullName = snap.val();
+    return fullName ? utilities.shortenedName(fullName) : "That player";
+}
+
+/**
+ * One partnership, written so the two orderings of a pair are the same key.
+ */
+function partnershipKey(a, b) {
+    return [a, b].sort().join("|");
+}
+
+/**
+ * The partnerships a stored match used up: one per team, and none at all for a
+ * singles match.
+ */
+function partnershipsIn(match) {
+    if (match?.partnerId == null || match?.opponentPartnerId == null) return [];
+    return [
+        partnershipKey(match.reportedBy, match.partnerId),
+        partnershipKey(match.opponentId, match.opponentPartnerId),
+    ];
+}
+
+/**
+ * How many times one pair may partner in this season. Set per season so a group
+ * can decide how much the same two players may stick together; seasons that
+ * predate doubles fall back to the default.
+ */
+function partnerRepeatLimit(season) {
+    const limit = season?.maxPartnerRepeats;
+    return Number.isInteger(limit) && limit > 0 ? limit : DEFAULT_MAX_PARTNER_REPEATS;
+}
+
+/**
+ * Checks both proposed partnerships against the season's limit.
+ *
+ * Every doubles match already in the log counts, contested ones included: a
+ * contest is temporary and puts points on hold rather than undoing the match,
+ * and resolving one by withdrawing it deletes the record, which frees the slot
+ * back up. `excludeMatchId` leaves the match being edited out of its own count.
+ *
+ * @return {Promise<string|null>} An error for the reporter, or null when both
+ *         pairs still have a match left in them.
+ */
+async function partnershipLimitError({ groupId, seasonId, group, reportedBy, pairs, excludeMatchId }) {
+    const season = await ladder.resolveSeason(groupId, seasonId, group);
+    const limit = partnerRepeatLimit(season);
+
+    const snap = await admin.database().ref(LADDER_MATCHES).child(groupId).child(seasonId).get();
+    const existing = Object.values(snap.val() ?? {})
+        .filter((match) => match?.id !== excludeMatchId);
+
+    const played = {};
+    existing.forEach((match) => {
+        partnershipsIn(match).forEach((key) => {
+            played[key] = (played[key] ?? 0) + 1;
+        });
+    });
+
+    for (const [a, b] of pairs) {
+        if ((played[partnershipKey(a, b)] ?? 0) < limit) continue;
+
+        const times = `${limit} ${limit === 1 ? "time" : "times"}`;
+        if (a === reportedBy || b === reportedBy) {
+            const partner = await playerName(a === reportedBy ? b : a);
+            return `You and ${partner} have already partnered ${times} this season, which is all this ladder allows. Play with someone else.`;
+        }
+        const [first, second] = await Promise.all([playerName(a), playerName(b)]);
+        return `${first} and ${second} have already partnered ${times} this season, which is all this ladder allows.`;
+    }
+
+    return null;
+}
+
+/**
+ * The two players a stored singles match put against each other, or null when
+ * it is doubles -- the singles limit counts meetings, and a doubles match isn't
+ * one. Two players who keep meeting across a doubles net are governed by the
+ * partnership limit instead.
+ */
+function singlesPairIn(match) {
+    if (match?.partnerId != null || match?.opponentPartnerId != null) return null;
+    if (match?.reportedBy == null || match?.opponentId == null) return null;
+    return partnershipKey(match.reportedBy, match.opponentId);
+}
+
+/**
+ * How many singles matches the same two players may report against each other
+ * in this season, or null when the season doesn't limit it.
+ *
+ * Unset is no limit: every season created before the setting existed carries
+ * nothing, and a cap nobody asked for shouldn't start rejecting results in a
+ * season already under way. A stored zero or negative is nobody's cap either.
+ */
+function singlesPerOpponentLimit(season) {
+    const limit = season?.singlesMatchesAllowedPerOpponent;
+    return Number.isInteger(limit) && limit > 0 ? limit : null;
+}
+
+/**
+ * Whether bringing the balls is worth anything in this season.
+ *
+ * Unset is on: the question has been asked and awarded since before it could be
+ * switched off, and reading those seasons as "off" would drop an award their
+ * players have been earning. Only an explicit false turns it off, which is what
+ * the app writes when a group switches it off.
+ */
+function ballPointsAllowed(season) {
+    return season?.pointForNewBalls !== false;
+}
+
+/**
+ * Checks the two players of a proposed singles match against the season's
+ * limit on how often they may meet.
+ *
+ * Counted the same way partnerships are: every singles match already in the log
+ * counts, contested ones included, and `excludeMatchId` leaves the match being
+ * edited out of its own count.
+ *
+ * @return {Promise<string|null>} An error for the reporter, or null when the
+ *         season doesn't limit meetings or these two still have one left.
+ */
+async function singlesLimitError({ groupId, seasonId, group, reportedBy, opponentId, excludeMatchId }) {
+    const season = await ladder.resolveSeason(groupId, seasonId, group);
+    const limit = singlesPerOpponentLimit(season);
+    if (limit == null) return null;
+
+    const snap = await admin.database().ref(LADDER_MATCHES).child(groupId).child(seasonId).get();
+    const pair = partnershipKey(reportedBy, opponentId);
+    const played = Object.values(snap.val() ?? {})
+        .filter((match) => match?.id !== excludeMatchId)
+        .filter((match) => singlesPairIn(match) === pair)
+        .length;
+
+    if (played < limit) return null;
+
+    const times = `${limit} ${limit === 1 ? "time" : "times"}`;
+    const opponent = await playerName(opponentId);
+    return `You and ${opponent} have already played ${times} this season, which is all this ladder allows. Play someone else.`;
 }
 
 /**
@@ -509,12 +835,12 @@ function validateSets(sets) {
  * than the question doesn't send the field at all, and a match without answers
  * simply gets no adjustment (see ladder_scoring.ballAdjustment).
  *
- * @param {*} balls              The raw `balls` field off the request body.
- * @param {string} reportedBy    Reporter's id -- one of the two answers to "who brought balls?".
- * @param {string} opponentId    Opponent's id -- the other.
+ * @param {*} balls               The raw `balls` field off the request body.
+ * @param {Array<string>} players Everyone in the match -- two, or four in
+ *                                doubles. "Who brought balls?" names one of them.
  * @return {{value:object|null}|{error:string}}
  */
-function normalizeBalls(balls, reportedBy, opponentId) {
+function normalizeBalls(balls, players) {
     if (balls == null) return { value: null };
     if (typeof balls !== "object") {
         return { error: "We couldn't read the ball answers for this match." };
@@ -534,8 +860,8 @@ function normalizeBalls(balls, reportedBy, opponentId) {
         return { value: { bothBrought: true, winnerKeptNewCan, broughtBy: null } };
     }
 
-    if (broughtBy !== reportedBy && broughtBy !== opponentId) {
-        return { error: "Say which of the two players brought balls." };
+    if (!players.includes(broughtBy)) {
+        return { error: "Say which player brought balls." };
     }
     return { value: { bothBrought: false, winnerKeptNewCan: null, broughtBy } };
 }

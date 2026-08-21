@@ -172,6 +172,7 @@ v1.post("/reportLadderMatch", (req, res) => ladderMatches.reportLadderMatch(req,
 v1.post("/deleteLadderMatch", (req, res) => ladderMatches.deleteLadderMatch(req, res));
 v1.post("/disputeLadderMatch", (req, res) => ladderMatches.disputeLadderMatch(req, res));
 v1.post("/withdrawLadderMatch", (req, res) => ladderMatches.withdrawLadderMatch(req, res));
+v1.post("/setLadderMatchVideo", (req, res) => ladderMatches.setLadderMatchVideo(req, res));
 
 // CRUD routes
 v1.post("/createUser", (req, res) => crud.createUser(req, res));

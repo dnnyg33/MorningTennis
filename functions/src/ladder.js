@@ -163,11 +163,17 @@ async function resolveSeason(groupId, seasonId, group) {
     const current = group?.ladderSeason;
     if (current != null && current.id === seasonId) {
         // Archive (or refresh) so this season outlives the group's current field.
+        // The rules travel with it: editing a match after the season ended is
+        // still judged by the limits that season was played under.
         await admin.database().ref(LADDER_SEASONS).child(groupId).child(seasonId).update({
             id: current.id,
             name: current.name ?? null,
             startTimestamp: current.startTimestamp ?? null,
             endTimestamp: current.endTimestamp ?? null,
+            allowDoubles: current.allowDoubles ?? null,
+            maxPartnerRepeats: current.maxPartnerRepeats ?? null,
+            singlesMatchesAllowedPerOpponent: current.singlesMatchesAllowedPerOpponent ?? null,
+            pointForNewBalls: current.pointForNewBalls ?? null,
         });
         return current;
     }
@@ -289,26 +295,53 @@ function emptyTally() {
 }
 
 /**
+ * The players on each side of a match, as arrays.
+ *
+ * Singles matches -- every match reported before doubles existed, and every
+ * singles match since -- carry a single winnerId/loserId. Doubles matches carry
+ * winnerIds/loserIds with two players each. Reading both shapes here is what
+ * lets the replay treat a season as one log rather than two.
+ *
+ * @return {{winnerIds:Array<string>, loserIds:Array<string>}|null} Null when the
+ *         record names no sides at all and can't be scored.
+ */
+function matchSides(match) {
+    const winnerIds = Array.isArray(match.winnerIds)
+        ? match.winnerIds.filter((id) => id != null)
+        : (match.winnerId != null ? [match.winnerId] : []);
+    const loserIds = Array.isArray(match.loserIds)
+        ? match.loserIds.filter((id) => id != null)
+        : (match.loserId != null ? [match.loserId] : []);
+
+    if (winnerIds.length === 0 || loserIds.length === 0) return null;
+    return { winnerIds, loserIds };
+}
+
+/**
  * Folds one match into the tallies, scoring it against `ranksBefore`.
  *
  * A player with no tally yet is unranked; we place them just below everyone
- * ranked (playerCount + 1), so the first match of a season -- both players
+ * ranked (playerCount + 1), so the first match of a season -- every player
  * unranked -- is pure base points (zero rank gap, zero distance).
  *
- * @return {object|null} What this match paid each side, or null if it was
+ * Singles and doubles fold in the same way: each side's games go on every player
+ * who was on it, and each player takes the points the scorer worked out for
+ * them. Only the formula differs -- see ladder_scoring.
+ *
+ * @return {object|null} What this match paid each player, or null if it was
  *         skipped. See [replayMatches].
  */
 function applyMatch(tallies, match, ranksBefore) {
-    const { winnerId, loserId } = match;
-    if (winnerId == null || loserId == null) return null; // skip malformed records
+    const sides = matchSides(match);
+    if (sides == null) return null; // skip malformed records
+    const { winnerIds, loserIds } = sides;
 
     const unrankedRank = Object.keys(tallies).length + 1;
-    const winnerRank = ranksBefore[winnerId] ?? unrankedRank;
-    const loserRank = ranksBefore[loserId] ?? unrankedRank;
+    const rankOf = (playerId) => ranksBefore[playerId] ?? unrankedRank;
 
-    // Re-express the stored (reporter-perspective) sets from the winner's side,
-    // so the scorer's loserGames really are the loser's games.
-    const winnerIsReporter = winnerId === match.reportedBy;
+    // Re-express the stored (reporter-perspective) sets from the winning side,
+    // so the scorer's loserGames really are the losing side's games.
+    const winnerIsReporter = winnerIds.includes(match.reportedBy);
     const sets = (match.sets || []).map((set) => ({
         winnerGames: winnerIsReporter ? set.reporterGames : set.opponentGames,
         loserGames: winnerIsReporter ? set.opponentGames : set.reporterGames,
@@ -317,41 +350,119 @@ function applyMatch(tallies, match, ranksBefore) {
     const winnerGames = sets.reduce((n, s) => n + s.winnerGames, 0);
     const loserGames = sets.reduce((n, s) => n + s.loserGames, 0);
 
-    const scored = scoring.scoreMatch({
-        winnerRank,
-        loserRank,
-        sets,
-        // Stored answers name a player by id, so the scorer needs both ids to
-        // tell whose side the balls bonus falls on.
-        balls: match.balls ?? null,
-        winnerId,
-        loserId,
+    const isDoubles = winnerIds.length > 1 || loserIds.length > 1;
+    const scored = isDoubles
+        ? scoring.scoreDoublesMatch({
+            winners: winnerIds.map((id) => ({ id, rank: rankOf(id) })),
+            losers: loserIds.map((id) => ({ id, rank: rankOf(id) })),
+            sets,
+            balls: match.balls ?? null,
+        })
+        : singlesAsPlayers(scoring.scoreMatch({
+            winnerRank: rankOf(winnerIds[0]),
+            loserRank: rankOf(loserIds[0]),
+            sets,
+            // Stored answers name a player by id, so the scorer needs both ids
+            // to tell whose side the balls bonus falls on.
+            balls: match.balls ?? null,
+            winnerId: winnerIds[0],
+            loserId: loserIds[0],
+        }), winnerIds[0], loserIds[0]);
+
+    scored.players.forEach((player) => {
+        const tally = (tallies[player.playerId] ??= emptyTally());
+        tally.points += player.points;
+        if (player.won) {
+            tally.wins += 1;
+            tally.gamesWon += winnerGames;
+            tally.gamesLost += loserGames;
+        } else {
+            tally.losses += 1;
+            tally.gamesWon += loserGames;
+            tally.gamesLost += winnerGames;
+        }
     });
 
-    const w = (tallies[winnerId] ??= emptyTally());
-    w.points += scored.winnerPoints;
-    w.wins += 1;
-    w.gamesWon += winnerGames;
-    w.gamesLost += loserGames;
-
-    const l = (tallies[loserId] ??= emptyTally());
-    l.points += scored.loserPoints;
-    l.losses += 1;
-    l.gamesWon += loserGames;
-    l.gamesLost += winnerGames;
+    const winner = scored.players.find((player) => player.won);
+    const loser = scored.players.find((player) => !player.won);
 
     return {
-        winnerId,
-        loserId,
-        winnerPoints: Math.round(scored.winnerPoints),
-        loserPoints: Math.round(scored.loserPoints),
-        // The parts the totals are made of, so the app can explain an award
-        // rather than just assert it.
+        // The whole award, player by player. Doubles has four rows; singles has
+        // two, so one shape explains every match.
+        players: scored.players.map((player) => ({
+            playerId: player.playerId,
+            won: player.won,
+            points: Math.round(player.points),
+            base: player.base,
+            distanceAdjustment: player.distanceAdjustment,
+            ballAdjustment: player.ballAdjustment,
+        })),
+        // The singles-shaped fields an app that predates doubles reads. On a
+        // doubles match they describe the two players it already knows about --
+        // the reporter and the opponent they named -- so an old client shows a
+        // true, if partial, account of the match rather than failing on it.
+        ...legacyAward(match, scored, winner, loser),
+        formulaVersion: scored.formulaVersion,
+    };
+}
+
+/**
+ * Re-expresses a singles award as the per-player rows doubles produces, so the
+ * replay only has one shape to fold and report.
+ */
+function singlesAsPlayers(scored, winnerId, loserId) {
+    return {
+        players: [
+            {
+                playerId: winnerId,
+                won: true,
+                base: scored.winnerBase,
+                distanceAdjustment: scored.distanceAdjustment,
+                ballAdjustment: scored.ballAdjustment.winner,
+                points: scored.winnerPoints,
+            },
+            {
+                playerId: loserId,
+                won: false,
+                base: scored.loserBase,
+                distanceAdjustment: 0,
+                ballAdjustment: scored.ballAdjustment.loser,
+                points: scored.loserPoints,
+            },
+        ],
         winnerBase: scored.winnerBase,
         loserBase: scored.loserBase,
-        distanceAdjustment: scored.distanceAdjustment,
-        ballAdjustment: scored.ballAdjustment,
         formulaVersion: scored.formulaVersion,
+    };
+}
+
+/**
+ * The pre-doubles award fields: one winner, one loser, and their points.
+ *
+ * For a doubles match those two are the reporter and the opponent they named --
+ * the pair an older app understands the match to have been between -- so the
+ * numbers it shows are that player's real award, never an invented one.
+ */
+function legacyAward(match, scored, winner, loser) {
+    const byId = (playerId) => scored.players.find((player) => player.playerId === playerId);
+    // One of these two is on each side of the match, whichever way it went.
+    const named = [byId(match.reportedBy), byId(match.opponentId)];
+
+    const legacyWinner = named.find((player) => player?.won === true) ?? winner;
+    const legacyLoser = named.find((player) => player?.won === false) ?? loser;
+
+    return {
+        winnerId: legacyWinner.playerId,
+        loserId: legacyLoser.playerId,
+        winnerPoints: Math.round(legacyWinner.points),
+        loserPoints: Math.round(legacyLoser.points),
+        winnerBase: legacyWinner.base,
+        loserBase: legacyLoser.base,
+        distanceAdjustment: legacyWinner.distanceAdjustment,
+        ballAdjustment: {
+            winner: legacyWinner.ballAdjustment,
+            loser: legacyLoser.ballAdjustment,
+        },
     };
 }
 
