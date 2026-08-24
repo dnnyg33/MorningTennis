@@ -630,6 +630,8 @@ async function inviteUserToGroup(req, res) {
  * @param goodwill - the goodwill of the user being updated
  * @param suspended - whether the user is suspended from the group
  * @param firebaseId - the firebaseId of the user being modified. If this value cannot be provided, the invitedUserToGroup function should be called.
+ * @param name - optional. The player's name, which lives on the user record rather than the membership.
+ * @param location - optional. The player's location, or null to clear it. Also on the user record.
  */
 async function modifyGroupMember(req, res) {
     try {
@@ -671,6 +673,8 @@ async function modifyGroupMember(req, res) {
             .child(body.firebaseId)
             .update({ utr: body.utr, goodwill: body.goodwill, suspended: body.suspended, lockUtr: body.lockUtr });
 
+        await updateUserRecord(body);
+
         return res.status(200).json({ groupId: body.groupId, userPublicId: body.userPublicId, message: "User updated" });
     } catch (err) {
         console.error("modifyGroupMember error:", err);
@@ -680,6 +684,39 @@ async function modifyGroupMember(req, res) {
         }
         // If headers already sent, just log — Express will handle the rest
     }
+}
+
+/**
+ * Name and location belong to the player, not to a membership, so an admin
+ * editing them writes to the user record. Older app versions send neither key,
+ * and an invited player has no user record yet (their id is an invite key), so
+ * both cases are left alone.
+ * @param body - the modifyGroupMember request body, already checked for admin rights
+ */
+async function updateUserRecord(body) {
+    const nameProvided = typeof body.name === "string" && body.name.trim().length > 0;
+    const locationProvided = body.location !== undefined;
+    if (!nameProvided && !locationProvided) {
+        return;
+    }
+
+    const userRef = admin.database().ref("approvedNumbers").child(body.firebaseId);
+    const userSnap = await userRef.once('value');
+    if (!userSnap.exists()) {
+        console.log("no user record for", body.firebaseId, "- skipping name/location update");
+        return;
+    }
+
+    const updates = {};
+    if (nameProvided) {
+        updates.name = body.name.trim();
+    }
+    if (locationProvided) {
+        const location = typeof body.location === "string" ? body.location.trim() : null;
+        updates.location = location === null || location === "" ? null : location;
+    }
+    console.log("updating user record", body.firebaseId, JSON.stringify(updates));
+    await userRef.update(updates);
 }
 
 /**
