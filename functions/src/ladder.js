@@ -5,7 +5,9 @@ const utilities = require("./utilities.js");
 module.exports.ladderStandings = ladderStandings;
 module.exports.buildStandings = buildStandings;
 module.exports.ladderMatchPoints = ladderMatchPoints;
+module.exports.ladderSeasonPoints = ladderSeasonPoints;
 module.exports.matchAward = matchAward;
+module.exports.seasonAwards = seasonAwards;
 module.exports.replayMatches = replayMatches;
 module.exports.resolveSeason = resolveSeason;
 
@@ -148,6 +150,57 @@ async function matchAward(groupId, seasonId, matchId) {
     const matches = await loadMatches(groupId, seasonId);
     if (matches.length === 0) return null;
     return replayMatches(matches).awards[matchId] ?? null;
+}
+
+/**
+ * POST /v1/ladderSeasonPoints
+ * body: { groupId, seasonId }
+ *
+ * Read-only. What every match in the season paid, keyed by match id -- the same
+ * awards [ladderMatchPoints] returns one of, for screens that list matches
+ * rather than open one.
+ *
+ * One replay answers for the whole log, so asking here once is cheaper than
+ * asking ladderMatchPoints per row: that endpoint replays the season to keep a
+ * single entry and throws the rest away.
+ *
+ * Matches the replay didn't score are simply absent, so a caller reads a missing
+ * key the same way it reads a null award: contested and on hold, or not in this
+ * season's log.
+ */
+async function ladderSeasonPoints(req, res) {
+    const body = req.body || {};
+    const { groupId, seasonId } = body;
+
+    if (!groupId || !seasonId) {
+        res.status(400).send({ error: "A group and a ladder season are required to load points." });
+        return;
+    }
+
+    try {
+        const awards = await seasonAwards(groupId, seasonId);
+        res.status(200).send({
+            data: {
+                result: "success",
+                awards,
+            },
+        });
+    } catch (e) {
+        console.error("ladderSeasonPoints error", e);
+        res.status(500).send({ error: "We couldn't load the points for this season. Please try again." });
+    }
+}
+
+/**
+ * What every scored match in the season paid, keyed by match id. Empty when the
+ * season has no matches to replay.
+ *
+ * @return {Promise<object>}
+ */
+async function seasonAwards(groupId, seasonId) {
+    const matches = await loadMatches(groupId, seasonId);
+    if (matches.length === 0) return {};
+    return replayMatches(matches).awards;
 }
 
 /**
