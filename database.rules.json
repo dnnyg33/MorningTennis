@@ -164,6 +164,65 @@
         {
             ".read": true,
             ".write": false
+        },
+        "user_meetups":
+        {
+            "$uid":
+            {
+                ".read": "auth != null && auth.uid === $uid",
+                ".write": "auth != null && auth.uid === $uid"
+            }
+        },
+
+        // What a ladder season charges. Written only by the payment functions,
+        // which use the Admin SDK and bypass these rules -- so .write is false
+        // for every client, with no exception. A price a client could write is
+        // a price a client could set to zero.
+        //
+        // Readable by anyone, like the group and the match log: an entry fee is
+        // shown on a sign-up page, including to someone not signed in yet.
+        "paid_seasons":
+        {
+            ".read": true,
+            ".write": false
+        },
+
+        // Who has paid into a season. Server-written only: a client that could
+        // write a status here could mark itself paid without paying, which is
+        // the whole reason the Stripe webhook is the only writer.
+        "registrations":
+        {
+            ".write": false,
+            "$groupId":
+            {
+                "$seasonId":
+                {
+                    // A player reads their own registration and nobody else's;
+                    // it carries what they paid and when.
+                    //
+                    // The season-wide list is deliberately left unreadable. An
+                    // organizer's roster needs an admin check, and these rules
+                    // cannot do one: admins are stored as the VALUES of
+                    // groups-v2/$groupId/admins, and rules can only look up
+                    // keys. That roster has to come from an endpoint that
+                    // checks server-side.
+                    "$userId":
+                    {
+                        ".read": "auth != null && auth.uid == $userId",
+                        ".write": false
+                    }
+                }
+            }
+        },
+
+        // A group's Stripe account id and payout readiness. The app never reads
+        // this directly -- it asks the payoutAccountStatus endpoint, which
+        // checks the caller is an admin and asks Stripe rather than trusting
+        // what we last stored. So nothing here is open to a client.
+        "connect_accounts":
+        {
+            ".read": false,
+            ".write": false
         }
     }
 }
