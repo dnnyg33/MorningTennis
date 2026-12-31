@@ -1,6 +1,8 @@
 const admin = require("firebase-admin");
 const ladder = require("./ladder.js");
+const notifications = require("./notifications.js");
 const utilities = require("./utilities.js");
+const payments = require("./payments.js");
 
 module.exports.reportLadderMatch = reportLadderMatch;
 module.exports.deleteLadderMatch = deleteLadderMatch;
@@ -173,6 +175,20 @@ async function reportLadderMatch(req, res) {
                 res.status(403).send({ error: "You're not a member of that group." });
                 return;
             }
+            // A paid season is closed to anyone who hasn't paid into it. Create
+            // only, like the checks above: an edit to a match already logged
+            // has to stay possible, and the entry it was played under was
+            // settled when it was written.
+            const ownFeeBlock = await payments.entryFeeBlockReason({
+                playerId: reportedBy,
+                groupId,
+                seasonId,
+                group,
+            });
+            if (ownFeeBlock != null) {
+                res.status(402).send({ error: ownFeeBlock });
+                return;
+            }
             // Everyone else in the match has to be a member in good standing --
             // a suspended player can't appear in a result at all.
             const others = players.filter((playerId) => playerId !== reportedBy);
@@ -188,6 +204,20 @@ async function reportLadderMatch(req, res) {
                 }
                 if (suspended) {
                     res.status(400).send({ error: `${who}'s account is inactive in this group, so you can't report a match with them.` });
+                    return;
+                }
+                // Checked for every player, not just the reporter -- otherwise
+                // one paid-up player could walk an unpaid one into the
+                // standings simply by naming them in a result.
+                const feeBlock = await payments.entryFeeBlockReason({
+                    playerId,
+                    groupId,
+                    seasonId,
+                    group,
+                    displayName: who,
+                });
+                if (feeBlock != null) {
+                    res.status(402).send({ error: feeBlock });
                     return;
                 }
             }
@@ -274,6 +304,12 @@ async function reportLadderMatch(req, res) {
         };
 
         await ref.set(match);
+
+        // Nothing here approves a result, so the other players in the match are
+        // told it exists -- they are the ones who can contest it. Awaited before
+        // the response because work left running after it may be killed, and it
+        // swallows its own failures so a push never costs a logged match.
+        await notifications.run_ladderMatchReportedNotification(match, { isEdit: editingId != null });
 
         // Return the freshly replayed standings so the client can render the new
         // board without a second round trip.

@@ -9,6 +9,8 @@ module.exports.getRegistrationTokensFromFirebaseIds = getRegistrationTokensFromF
 module.exports.filterByNotificationPreference = filterByNotificationPreference;
 module.exports.groupIdFromWeekPath = groupIdFromWeekPath;
 module.exports.run_matchingSlotsNotification = run_matchingSlotsNotification;
+module.exports.run_ladderMatchReportedNotification = run_ladderMatchReportedNotification;
+module.exports.ladderScoreLine = ladderScoreLine;
 
 const admin = require("firebase-admin");
 const index = require("./index.js")
@@ -27,6 +29,10 @@ const NOTIFICATION_CATEGORIES = {
     matchingSlots: "matchingSlots",
     //every algorithm but when-is-good: the sort has put you down to play
     playReminders: "playReminders",
+    //somebody filed a ladder result you are in. Off the schedule entirely, so
+    //unlike the two above it does not follow the group's sorting algorithm —
+    //what decides whether a group sends it is whether its ladder is switched on
+    ladderResults: "ladderResults",
 };
 //exported here rather than with the functions at the top: a const is not
 //hoisted, so reading it up there throws before this line runs
@@ -546,6 +552,119 @@ function latestSubmissionsByMember(week, exceptId) {
         }
     }
     return Object.values(byMember).map((entry) => entry.submission)
+}
+
+/**"Sue C. reported your 6-4, 6-3 win" — to everyone in a ladder match except
+ * whoever filed it.
+ *
+ * A ladder result goes straight into the log and is scored on the next read,
+ * with no approval step, so the only thing between a wrong score and the
+ * standings is a player noticing it. That is what this is for: the players who
+ * did not file the result are the ones who can contest it (see
+ * disputeLadderMatch), and they cannot contest what nobody told them about.
+ * The reporter already knows, so the reporter is left out.
+ *
+ * An edit is announced too, and worded as one. Re-reporting a score moves the
+ * same points a new match does and lands on the same players, so hearing about
+ * the first but not the second would leave the more suspicious of the two
+ * silent.
+ *
+ * The body reads from the recipient's side of the net — a win is "your win" —
+ * so the match goes out in two sends rather than four. A doubles pair hears the
+ * same line, which is true of both of them.
+ *
+ * Never throws: a push that can't go out must not fail a match that is already
+ * in the log.
+ *
+ * @param {object} match     The record as written, per reportLadderMatch.
+ * @param {boolean} isEdit   Whether this re-reported an existing match.
+ */
+async function run_ladderMatchReportedNotification(match, { isEdit = false } = {}) {
+    try {
+        if (match == null) return;
+        const winners = ladderSideOf(match.winnerIds, match.winnerId)
+        const losers = ladderSideOf(match.loserIds, match.loserId)
+        if (winners.length == 0 || losers.length == 0) {
+            console.log("Ladder match " + match.id + " names no sides, nobody to tell")
+            return;
+        }
+
+        const reporter = await memberName(match.reportedBy)
+        //an empty score reads as "your win", which is still worth sending
+        const score = ladderScoreLine(match, winners)
+        const scored = score === "" ? "" : score + " "
+
+        for (const side of [{ ids: winners, won: true }, { ids: losers, won: false }]) {
+            const told = side.ids.filter((id) => id != null && id !== match.reportedBy)
+            if (told.length == 0) continue;
+            const recipients = await filterByNotificationPreference(match.groupId, told, NOTIFICATION_CATEGORIES.ladderResults)
+            if (recipients.length == 0) continue;
+            const registrationTokens = await getRegistrationTokensFromFirebaseIds(recipients)
+            const message = {
+                "notification": {
+                    "title": isEdit ? "Match score updated" : "Match reported",
+                    "body": ladderMatchBody(reporter, scored, side.won, isEdit),
+                },
+                "tokens": registrationTokens,
+            };
+            await sendNotificationsToGroup(message, registrationTokens)
+        }
+    } catch (e) {
+        console.error("Could not tell the other players about ladder match " + (match == null ? null : match.id) + ": " + e)
+    }
+}
+
+function ladderMatchBody(reporter, scored, won, isEdit) {
+    if (isEdit) {
+        return won
+            ? reporter + " changed the score. It is now your " + scored + "win. Tap to review it."
+            : reporter + " changed the score. It is now a " + scored + "win against you. Tap to review it.";
+    }
+    return won
+        ? reporter + " reported your " + scored + "win. Tap to review it."
+        : reporter + " reported a " + scored + "win against you. Tap to review it.";
+}
+
+/**One side of a ladder match. Doubles carries winnerIds/loserIds; a singles
+ * match — and everything reported before doubles existed — carries the single
+ * winnerId/loserId, so both shapes are read the way the standings replay reads
+ * them (see matchSides in ladder.js). */
+function ladderSideOf(ids, id) {
+    if (Array.isArray(ids)) return ids.filter((playerId) => playerId != null);
+    return id == null ? [] : [id];
+}
+
+/**"6-4, 3-6, 7-5", from the winning side. Sets are stored from the reporter's
+ * point of view, so they are turned around when the reporter lost — a body that
+ * announces a win has to quote the score of one.
+ *
+ * Empty for a record with no readable sets, which the caller words around
+ * rather than sending a half-written score. */
+function ladderScoreLine(match, winnerIds) {
+    //written as a list, but firebase hands back a map when keys are sparse
+    const sets = Object.values(match.sets || {}).filter((set) => set != null)
+    const winnerReported = winnerIds.includes(match.reportedBy)
+    return sets
+        .filter((set) => set.reporterGames != null && set.opponentGames != null)
+        .map((set) => winnerReported
+            ? set.reporterGames + "-" + set.opponentGames
+            : set.opponentGames + "-" + set.reporterGames)
+        .join(", ")
+}
+
+/**What to call a member in a push: the name on their user record, shortened
+ * the way the schedule shortens it. "Someone" when there is no name to read,
+ * so a body still makes sense rather than naming an id. */
+async function memberName(firebaseId) {
+    if (firebaseId == null) return "Someone";
+    try {
+        const name = (await admin.database().ref("approvedNumbers").child(firebaseId).child("name").once('value')).val()
+        if (name == null || String(name).trim() === "") return "Someone";
+        return utilities.shortenedName(String(name).trim())
+    } catch (e) {
+        console.error("Could not read the name of " + firebaseId + ": " + e)
+        return "Someone";
+    }
 }
 
 async function getFirebaseIdsInGroup(groupId) {

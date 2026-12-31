@@ -22,6 +22,8 @@ const ladder = require("./ladder.js");
 const ladderMatches = require("./ladder_matches.js");
 const utilities = require("./utilities.js");
 const scheduleTiming = require("./scheduleTiming.js");
+const payments = require("./payments.js");
+const auth = require("./auth.js");
 
 // If you define helpers like createNewWeekDbPath here, keep them.
 // Otherwise ensure you import them from wherever they live.
@@ -82,6 +84,15 @@ app.use((req, res, next) => {
     res.setHeader("Vary", "Origin");
     next();
 });
+
+// Stripe's webhook must be mounted before the JSON parser below. Its signature
+// is computed over the exact bytes Stripe sent, and express.json() would parse
+// and discard them, leaving nothing to verify against.
+app.post(
+    "/v1/payments/webhook",
+    express.raw({ type: "application/json" }),
+    (req, res) => payments.handleWebhook(req, res),
+);
 
 // JSON body parsing for all routes
 app.use(express.json());
@@ -175,6 +186,17 @@ v1.post("/disputeLadderMatch", (req, res) => ladderMatches.disputeLadderMatch(re
 v1.post("/withdrawLadderMatch", (req, res) => ladderMatches.withdrawLadderMatch(req, res));
 v1.post("/setLadderMatchVideo", (req, res) => ladderMatches.setLadderMatchVideo(req, res));
 
+// Payment routes. These are the only authenticated routes on this API -- see
+// auth.js for why the middleware isn't applied globally.
+v1.post("/payments/createPayoutAccount", auth.requireAuth, auth.requireGroupAdmin,
+    (req, res) => payments.createPayoutAccount(req, res));
+v1.post("/payments/payoutAccountStatus", auth.requireAuth, auth.requireGroupAdmin,
+    (req, res) => payments.payoutAccountStatus(req, res));
+v1.post("/payments/setSeasonPrice", auth.requireAuth, auth.requireGroupAdmin,
+    (req, res) => payments.setSeasonPrice(req, res));
+v1.post("/payments/createRegistrationIntent", auth.requireAuth,
+    (req, res) => payments.createRegistrationIntent(req, res));
+
 // CRUD routes
 v1.post("/createUser", (req, res) => crud.createUser(req, res));
 v1.post("/joinGroupRequest", (req, res) => crud.joinGroupRequest(req, res));
@@ -240,7 +262,7 @@ app.use("/v1", v1);
 app.use("/v2", v2);
 
 // Export ONE HTTP function (v2)
-exports.api = onRequest(app);
+exports.api = onRequest({ secrets: payments.SECRETS }, app);
 
 // ===========================
 // Realtime Database Triggers (v2)
