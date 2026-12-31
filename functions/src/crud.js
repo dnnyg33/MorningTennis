@@ -17,7 +17,79 @@ module.exports.deleteGroup = deleteGroup;
 module.exports.createGroup = createGroup;
 module.exports.logout = logout;
 module.exports.removePlayerFromGroup = removePlayerFromGroup;
+//exported for testing: the group limit is the paywall, so it's worth asserting on
+module.exports.hasActiveProSubscription = hasActiveProSubscription;
+module.exports.proSubscriptionRequiredToJoin = proSubscriptionRequiredToJoin;
 
+
+/**
+ * Whether a group holds new members as inactive. The flag lives on the group:
+ * groups-v2/{groupId}/suspendOnJoin, set by admins in group settings. Absent
+ * means new members join active.
+ */
+async function groupSuspendsOnJoin(groupId) {
+    const snapshot = await admin.database().ref("groups-v2").child(groupId).child("suspendOnJoin").get();
+    return snapshot.val() === true;
+}
+
+/**
+ * How many groups an account without Pro can belong to. Being in a second group
+ * is one of the things Pro is sold on, so the count is checked here rather than
+ * only in the app — a client that skips the question would otherwise be taken
+ * at its word.
+ */
+const FREE_GROUP_LIMIT = 1;
+
+/** What every path answers with when the limit is what stopped the join. */
+const SUBSCRIPTION_REQUIRED = "A Pro subscription is required to be in more than one group.";
+
+/**
+ * The groups a user belongs to. The list is written as an array, but Firebase
+ * hands a sparse one back as an object, so both shapes are flattened here.
+ */
+async function groupIdsForUser(userId) {
+    const snapshot = await admin.database().ref("approvedNumbers").child(userId).child("groups").get();
+    return Object.values(snapshot.val() ?? {}).filter((groupId) => groupId != null);
+}
+
+/**
+ * Whether the user is holding a Pro subscription that hasn't run out.
+ *
+ * subscriptions/ collects one pushed record per purchase and per renewal the
+ * app has noticed, so a long-standing subscriber has several — any one of them
+ * reaching into the future is enough.
+ *
+ * The records are written by the app, so this stops a client that simply
+ * doesn't ask rather than a forged record; moving the question to RevenueCat's
+ * API would close that, and this is the one place that would have to change.
+ */
+async function hasActiveProSubscription(userId) {
+    const snapshot = await admin.database().ref("subscriptions").get();
+    return Object.values(snapshot.val() ?? {}).some((subscription) => {
+        if (subscription == null || subscription.userId != userId) {
+            return false;
+        }
+        const expires = new Date(subscription.dateExpires).getTime();
+        //a date that won't parse is treated as no subscription, not as a free pass
+        return !isNaN(expires) && expires > Date.now();
+    });
+}
+
+/**
+ * Whether joining groupId would put userId past [FREE_GROUP_LIMIT] with no
+ * subscription to cover it.
+ *
+ * Someone who is already in the group is never stopped — their caller has its
+ * own "already in group" answer — and neither is anyone who is already over the
+ * limit from before it existed, so long as they aren't adding to the pile.
+ */
+async function proSubscriptionRequiredToJoin(userId, groupId) {
+    const groupIds = await groupIdsForUser(userId);
+    if (groupIds.includes(groupId) || groupIds.length < FREE_GROUP_LIMIT) {
+        return false;
+    }
+    return !(await hasActiveProSubscription(userId));
+}
 
 /**
  * When a user signs up to the app, this function is called to create a user object in the database.
@@ -51,6 +123,13 @@ function createUser(req, res) {
                 serverUser.lastVisited = new Date().toLocaleString('en-US', { timeZone: 'America/Denver' });
                 serverUser.firebaseId = key;
                 serverUser.appVersion = body.appVersion;
+                serverUser.name = body.name; //update name in case it was changed
+                //update location if provided, otherwise keep whatever is already stored
+                serverUser.location = body.location ?? serverUser.location ?? null;
+                //birthday is stored as "MM-DD" (no year); keep existing if not provided
+                serverUser.birthday = body.birthday ?? serverUser.birthday ?? null;
+                console.log('body.name: ' + body.name)
+                console.log('server.name: ' + serverUser.name)
                 console.log("serverUser: " + JSON.stringify(serverUser))
                 console.log("key: " + key)
                 admin.database().ref("approvedNumbers").child(key).update(serverUser);
@@ -82,11 +161,23 @@ function createUser(req, res) {
             name: body.name,
             email: body.email ?? null,
             phoneNumber: body.phoneNumber ?? null,
+            location: body.location ?? null,
+            birthday: body.birthday ?? null,
             firebaseId: body.firebaseId,
             groups: preExistingGroups,
         };
         console.log("newUser: " + JSON.stringify(newUser))
-        admin.database().ref("approvedNumbers").child(body.firebaseId).set(newUser);
+        await admin.database().ref("approvedNumbers").child(body.firebaseId).set(newUser);
+        //the invitations have been turned into real group memberships, so they are no longer outstanding
+        if (preExistingGroups.length > 0) {
+            await admin.database().ref("invitedUsers").child(body.phoneNumber).remove();
+            //groups with suspendOnJoin on hold new members as inactive until an admin activates them
+            for (const groupId of preExistingGroups) {
+                if (await groupSuspendsOnJoin(groupId)) {
+                    await admin.database().ref("member_rankings").child(groupId).child(body.firebaseId).update({ "suspended": true });
+                }
+            }
+        }
         res.status(200).send(newUser);
     })
 };
@@ -108,12 +199,43 @@ async function joinGroupRequest(req, res) {
             res.status(400).send({ "result": "failure", "reason": "group not found" })
             return;
         }
+        //asked before a private group's request is raised too, so nobody waits on an
+        //admin for an approval that would be turned down at the last step
+        if (await proSubscriptionRequiredToJoin(body.userId, body.groupId)) {
+            res.send({ "result": "subscriptionRequired", "reason": SUBSCRIPTION_REQUIRED })
+            return;
+        }
         if (group.visibility == "public") {
             //append groupId to user's list of groups
-            addGroupToUser();
+            addGroupToUser(group);
         } else if (group.visibility == "private" || group.visibility == "unlisted") {//unlisted is just for testing.
             const request = {
                 "userId": body.userId, "status": "pending", "dateInitiated": new Date().getTime(), "groupId": body.groupId
+            }
+            const adminIds = Object.values(group.admins ?? {})
+
+            //the client only sends userId, so look up the phone number the invitations are keyed by
+            const phoneNumber = body.phoneNumber ??
+                (await admin.database().ref("approvedNumbers").child(body.userId).child("phoneNumber").once('value')).val()
+            if (phoneNumber != null) {
+                const invitationsSnapshot = await admin.database().ref("invitedUsers").child(phoneNumber).once('value')
+                const allUserInvitations = Object.entries(invitationsSnapshot.val() ?? {})
+                const invitationsToThisGroup = allUserInvitations.filter(([, invitation]) => invitation.group == body.groupId)
+                if (invitationsToThisGroup.length > 0) {
+                    //already invited, so consume the invitation and join them rather than asking the admins again
+                    for (const [key, invitation] of invitationsToThisGroup) {
+                        await admin.database().ref("invitedUsers").child(phoneNumber).child(key).remove()
+                    }
+                    const invitedName = invitationsToThisGroup[0][1].providedName ?? "A new user"
+                    const registrationTokens = await notifications.getRegistrationTokensFromFirebaseIds(adminIds)
+                    const message = {
+                        "notification": { "title": "Invitation accepted", "body": invitedName + " has accepted the invitation to join " + group.name + "." },
+                        "tokens": registrationTokens
+                    };
+                    await notifications.sendNotificationsToGroup(message, registrationTokens)
+                    addGroupToUser(group);
+                    return;
+                }
             }
 
             //find any existing, pending and delete
@@ -129,18 +251,21 @@ async function joinGroupRequest(req, res) {
                 admin.database().ref("joinRequests").child(body.groupId).push(request)
                 console.log("notifying admins...")
                 // notify admins
-                let adminIds = Object.values(group.admins)
                 console.log("adminIds: " + JSON.stringify(adminIds))
-                const message = { "notification": { "title": "New join request", "body": "A new user has requested to join " + group.name + ". Tap to view the request." } };
+                const registrationTokens = await notifications.getRegistrationTokensFromFirebaseIds(adminIds)
+                const message = {
+                    "notification": { "title": "New join request", "body": "A new user has requested to join " + group.name + ". Tap to view the request." },
+                    "tokens": registrationTokens
+                };
 
-                await notifications.sendNotificationsToGroup(message, await notifications.getRegistrationTokensFromFirebaseIds(adminIds))
+                await notifications.sendNotificationsToGroup(message, registrationTokens)
             }).then(() => {
                 res.send({ "result": "pending" })
             })
         }
     }).catch((error) => { console.error(error); res.send(500, { "result": "failure", "reason": error }); });
 
-    function addGroupToUser() {
+    function addGroupToUser(group) {
         admin.database().ref("approvedNumbers").child(body.userId).child('groups').once('value', async (snapshotGroups) => {
             var groups = snapshotGroups.val();
             if (groups == null) {
@@ -149,8 +274,9 @@ async function joinGroupRequest(req, res) {
             if (groups.includes(body.groupId)) {
                 res.send({ "result": "failure", "reason": "already in group" });
             } else {
-                //create member_ranking for this user
-                admin.database().ref("member_rankings").child(body.groupId).child(body.userId).set({ "utr": 4, "goodwill": 1 })
+                //create member_ranking for this user. Groups with suspendOnJoin on
+                //hold new members as inactive until an admin activates them.
+                admin.database().ref("member_rankings").child(body.groupId).child(body.userId).set({ "utr": 4, "goodwill": 1, "suspended": group.suspendOnJoin === true })
 
                 groups.push(body.groupId);
                 admin.database().ref("approvedNumbers").child(body.userId).child("groups").set(groups);
@@ -318,6 +444,14 @@ async function approveJoinRequest(req, res) {
                 return;
             }
 
+            //a request can sit for days, and the user's group count can change while it
+            //does, so the limit is checked again here rather than trusted from the ask
+            if (await proSubscriptionRequiredToJoin(joinRequest.userId, body.groupId)) {
+                //left pending: the request becomes approvable again if they subscribe
+                res.send({ "result": "subscriptionRequired", "reason": SUBSCRIPTION_REQUIRED })
+                return;
+            }
+
             //change status of request to approved
             joinRequest.status = "approved"
             admin.database().ref("joinRequests").child(body.groupId).child(body.pushId).update(joinRequest)
@@ -344,7 +478,8 @@ async function approveJoinRequest(req, res) {
             }
 
             console.log("create member_ranking for this user")
-            admin.database().ref("member_rankings").child(body.groupId).child(joinRequest.userId).set({ "utr": 4, "goodwill": 1 })
+            //groups with suspendOnJoin on hold new members as inactive until an admin activates them
+            admin.database().ref("member_rankings").child(body.groupId).child(joinRequest.userId).set({ "utr": 4, "goodwill": 1, "suspended": group.suspendOnJoin === true })
 
             console.log("send notification to user")
             admin.database().ref("approvedNumbers").child(joinRequest.userId).once('value', (snapshot) => {
@@ -446,6 +581,12 @@ async function inviteUserToGroup(req, res) {
                         res.status(200).send({ "groupId": body.groupId, "userPublicId": body.userPublicId, "message": "Existing user added to first group" })
                     } else if (user.groups.includes(body.groupId)) {
                         res.status(200).send({ "groupId": body.groupId, "userPublicId": body.userPublicId, "message": "User already in group" })
+                    } else if (await proSubscriptionRequiredToJoin(key, body.groupId)) {
+                        //an admin adding someone is still that someone joining a second
+                        //group, so the invitation is turned down rather than being the
+                        //way around the limit
+                        res.status(200).send({ "groupId": body.groupId, "userPublicId": body.userPublicId, "message": SUBSCRIPTION_REQUIRED })
+                        return;
                     } else {
                         user.groups.push(body.groupId)
                         console.log(user.groups)
@@ -489,6 +630,8 @@ async function inviteUserToGroup(req, res) {
  * @param goodwill - the goodwill of the user being updated
  * @param suspended - whether the user is suspended from the group
  * @param firebaseId - the firebaseId of the user being modified. If this value cannot be provided, the invitedUserToGroup function should be called.
+ * @param name - optional. The player's name, which lives on the user record rather than the membership.
+ * @param location - optional. The player's location, or null to clear it. Also on the user record.
  */
 async function modifyGroupMember(req, res) {
     try {
@@ -530,6 +673,8 @@ async function modifyGroupMember(req, res) {
             .child(body.firebaseId)
             .update({ utr: body.utr, goodwill: body.goodwill, suspended: body.suspended, lockUtr: body.lockUtr });
 
+        await updateUserRecord(body);
+
         return res.status(200).json({ groupId: body.groupId, userPublicId: body.userPublicId, message: "User updated" });
     } catch (err) {
         console.error("modifyGroupMember error:", err);
@@ -542,9 +687,44 @@ async function modifyGroupMember(req, res) {
 }
 
 /**
- * Removes a player from a group. Only an admin of the group can remove a player.
+ * Name and location belong to the player, not to a membership, so an admin
+ * editing them writes to the user record. Older app versions send neither key,
+ * and an invited player has no user record yet (their id is an invite key), so
+ * both cases are left alone.
+ * @param body - the modifyGroupMember request body, already checked for admin rights
+ */
+async function updateUserRecord(body) {
+    const nameProvided = typeof body.name === "string" && body.name.trim().length > 0;
+    const locationProvided = body.location !== undefined;
+    if (!nameProvided && !locationProvided) {
+        return;
+    }
+
+    const userRef = admin.database().ref("approvedNumbers").child(body.firebaseId);
+    const userSnap = await userRef.once('value');
+    if (!userSnap.exists()) {
+        console.log("no user record for", body.firebaseId, "- skipping name/location update");
+        return;
+    }
+
+    const updates = {};
+    if (nameProvided) {
+        updates.name = body.name.trim();
+    }
+    if (locationProvided) {
+        const location = typeof body.location === "string" ? body.location.trim() : null;
+        updates.location = location === null || location === "" ? null : location;
+    }
+    console.log("updating user record", body.firebaseId, JSON.stringify(updates));
+    await userRef.update(updates);
+}
+
+/**
+ * Removes a player from a group. Only an admin of the group can remove another
+ * player; anyone can remove themselves (leaving the group), which is the case
+ * where adminId and firebaseId resolve to the same user.
  * @param groupId - the group to remove the player from
- * @param adminId - the admin performing the removal
+ * @param adminId - the user performing the removal (an admin, or the player themselves)
  * @param firebaseId - the firebaseId of the player to remove
  */
 async function removePlayerFromGroup(req, res) {
@@ -564,36 +744,44 @@ async function removePlayerFromGroup(req, res) {
 
         const db = admin.database();
         const adminId = await utilities.sanitizeUserIdToFirebaseId(body.adminId);
+        // Callers may send a public id for the player; fall back to what was sent
+        // when the lookup finds nothing so the paths below stay unchanged.
+        const targetId = (await utilities.sanitizeUserIdToFirebaseId(body.firebaseId)) || body.firebaseId;
 
-        // Verify admin
+        // Verify admin, unless the caller is removing themselves (leaving the group)
         const adminsSnap = await db.ref('groups-v2').child(body.groupId).child('admins').once('value');
         const adminList = adminsSnap.val() || {};
 
+        const isSelfRemoval = adminId != null && adminId === targetId;
         const isAdmin = Object.values(adminList).some(v => v === adminId);
-        if (!isAdmin) {
+        if (!isAdmin && !isSelfRemoval) {
             return res.status(403).json({ message: "adminId is not an admin of this group" });
         }
 
         // Check if removing an admin (not allowed if they're the only admin)
-        const playerIsAdmin = Object.values(adminList).some(v => v === body.firebaseId);
+        const playerIsAdmin = Object.values(adminList).some(v => v === targetId);
         const adminCount = Object.values(adminList).filter(v => !v.endsWith("_deleted")).length;
         if (playerIsAdmin && adminCount <= 1) {
-            return res.status(400).json({ message: "Cannot remove the only admin. Transfer admin rights first." });
+            return res.status(400).json({
+                message: isSelfRemoval
+                    ? "You are the only admin of this group. Make someone else an admin before leaving."
+                    : "Cannot remove the only admin. Transfer admin rights first."
+            });
         }
 
         // Remove group from user's groups array
-        const userGroupsSnap = await db.ref("approvedNumbers").child(body.firebaseId).child("groups").once('value');
+        const userGroupsSnap = await db.ref("approvedNumbers").child(targetId).child("groups").once('value');
         const userGroups = userGroupsSnap.val() || [];
         const newGroups = userGroups.filter(g => g !== body.groupId);
-        await db.ref("approvedNumbers").child(body.firebaseId).child("groups").set(newGroups);
+        await db.ref("approvedNumbers").child(targetId).child("groups").set(newGroups);
 
         // Remove member_rankings entry
-        await db.ref("member_rankings").child(body.groupId).child(body.firebaseId).remove();
+        await db.ref("member_rankings").child(body.groupId).child(targetId).remove();
 
         // If player was admin, mark them as deleted in admin list
         if (playerIsAdmin) {
             for (const [key, value] of Object.entries(adminList)) {
-                if (value === body.firebaseId) {
+                if (value === targetId) {
                     await db.ref("groups-v2").child(body.groupId).child("admins").child(key).set(value + "_deleted");
                 }
             }
@@ -737,6 +925,7 @@ async function createGroup(req, res) {
         sortingAlgorithm: body.group.sortingAlgorithm,
         memberCount: 1,
         meetups2: body.group.meetups2,
+        suspendOnJoin: body.group.suspendOnJoin === true,
     }
     const newGroupRef = admin.database().ref("groups-v2").child(body.group.id).set(newGroup);
     //add group to user's list of groups

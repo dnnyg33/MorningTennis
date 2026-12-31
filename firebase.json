@@ -1,10 +1,13 @@
 {
+  "database": {
+    "rules": "database.rules.json"
+  },
   "functions": {
     "source": "functions"
   },
   "hosting": {
     "site": "morning-tennis",
-    "public": "./web/flutter/web/",
+    "public": "./web/flutter/",
     "ignore": [
       "firebase.json",
       "**/.*",
@@ -13,25 +16,30 @@
     "rewrites": [
       {
         "source": "**",
-        "destination": "/web/index.html"
+        "destination": "/index.html"
       }
     ]
   },
   "emulators": {
     "auth": {
-      "port": 9099
+      "port": 9099,
+      "host": "0.0.0.0"
     },
     "functions": {
-      "port": 5001
+      "port": 5001,
+      "host": "0.0.0.0"
     },
     "database": {
-      "port": 9000
+      "port": 9000,
+      "host": "0.0.0.0"
     },
     "hosting": {
-      "port": 5001
+      "port": 5000,
+      "host": "0.0.0.0"
     },
     "ui": {
-      "enabled": true
+      "enabled": true,
+      "host": "0.0.0.0"
     }
   }
 }

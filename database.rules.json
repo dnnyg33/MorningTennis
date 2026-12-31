@@ -1,50 +1,6 @@
 {
     "rules":
     {
-        "sorted":
-        {
-            "$date":
-            {
-                "slots":
-                {
-                    ".write": true
-                }
-            },
-            ".write": false,
-            ".read": true
-        },
-        "sorted-v3":
-        {
-            "$date":
-            {
-                "$dayName":
-                {
-                    "$playerLocation":
-                    {
-                        ".write": "data.child('phoneNumber').val() == newData.child('phoneNumber').val() || newData.child('adminUpdated').val() == 'true'",
-                        ".read": true
-                    }
-                }
-            },
-            ".write": false,
-            ".read": true
-        },
-        "sorted-v4":
-        {
-            "$date":
-            {
-                "$dayName":
-                {
-                    "$playerLocation":
-                    {
-                        ".write": "data.child('phoneNumber').val() == newData.child('phoneNumber').val() || newData.child('adminUpdated').val() == 'true'",
-                        ".read": true
-                    }
-                }
-            },
-            ".write": false,
-            ".read": true
-        },
         "sorted-v5":
         {
             "$groupId":
@@ -70,20 +26,25 @@
             ".write": false,
             ".read": true
         },
-        "sorted-v2":
+        "sorted-v6":
         {
-            "$date":
+            "$groupId":
             {
-                "slots":
+                "$sortingAlgorithm":
                 {
-                    ".write": true
-                },
-                "$dayName":
-                {
-                    "$playerLocation":
+                    "$date":
                     {
-                        ".write": "data.child('phoneNumber').val() == newData.child('phoneNumber').val() || newData.child('adminUpdated').val() == 'true'",
-                        ".read": true
+                        "$dayName":
+                        {
+                            "players":
+                            {
+                                "$playerLocation":
+                                {
+                                    ".write": "data.child('phoneNumber').val() == newData.child('phoneNumber').val() || newData.child('adminUpdated').val() == 'true'",
+                                    ".read": true
+                                }
+                            }
+                        }
                     }
                 }
             },
@@ -98,25 +59,25 @@
                 ".write": true
             }
         },
-        "incoming":
+        "rsvps-v1":
         {
             ".read": true,
-            ".write": true
-        },
-        "incoming-v3":
-        {
+            ".write": false,
             "$groupId":
             {
                 "$date":
                 {
-                    "$timestamp":
+                    "$firebaseId":
                     {
-                        ".read": true,
-                        ".write": "root.child('approvedNumbers').child(newData.child('firebaseId').val()).child('suspended').val() != true"
+                        ".write": true
                     }
                 }
-            },
-            ".read": true
+            }
+        },
+        "incoming":
+        {
+            ".read": true,
+            ".write": true
         },
         "incoming-v4":
         {
@@ -127,15 +88,11 @@
                     "$timestamp":
                     {
                         ".read": true,
-                        ".write": "root.child('approvedNumbers').child(newData.child('firebaseId').val()).child('suspended').val() != true"
+                        ".write": "root.child('member_rankings').child($groupId).child(newData.child('firebaseId').val()).child('suspended').val() != true"
                     }
                 }
             },
             ".read": true
-        },
-        "incoming-v2":
-        {
-            ".write": false
         },
         "approvedNumbers":
         {
@@ -146,25 +103,21 @@
                 ".write": "auth != null"
             }
         },
-        "groups":
-        {
-            ".read": true,
-            ".write": true,
-            "id":
-            {
-                ".write": false
-            }
-        },
         "groups-v2":
         {
             ".read": true,
             ".write": true,
             "id":
             {
-                ".write": false
+                ".write": true
             }
         },
         "reservations":
+        {
+            ".read": true,
+            ".write": true
+        },
+        "reservationNotes":
         {
             ".read": true,
             ".write": true
@@ -183,6 +136,93 @@
         {
             ".read": true,
             ".write": "auth != null"
+        },
+        "invitedUsers":
+        {
+            ".read": true,
+            ".write": false,
+            "$phoneNumber":
+            {
+                ".write": true
+            }
+        },
+        "ladder_matches":
+        {
+            ".read": true
+        },
+        "sets":
+        {
+            ".write": true,
+            ".read": true
+        },
+        "sets-v2":
+        {
+            ".write": true,
+            ".read": true
+        },
+        "results-v2":
+        {
+            ".read": true,
+            ".write": false
+        },
+        "user_meetups":
+        {
+            "$uid":
+            {
+                ".read": "auth != null && auth.uid === $uid",
+                ".write": "auth != null && auth.uid === $uid"
+            }
+        },
+
+        // What a ladder season charges. Written only by the payment functions,
+        // which use the Admin SDK and bypass these rules -- so .write is false
+        // for every client, with no exception. A price a client could write is
+        // a price a client could set to zero.
+        //
+        // Readable by anyone, like the group and the match log: an entry fee is
+        // shown on a sign-up page, including to someone not signed in yet.
+        "paid_seasons":
+        {
+            ".read": true,
+            ".write": false
+        },
+
+        // Who has paid into a season. Server-written only: a client that could
+        // write a status here could mark itself paid without paying, which is
+        // the whole reason the Stripe webhook is the only writer.
+        "registrations":
+        {
+            ".write": false,
+            "$groupId":
+            {
+                "$seasonId":
+                {
+                    // A player reads their own registration and nobody else's;
+                    // it carries what they paid and when.
+                    //
+                    // The season-wide list is deliberately left unreadable. An
+                    // organizer's roster needs an admin check, and these rules
+                    // cannot do one: admins are stored as the VALUES of
+                    // groups-v2/$groupId/admins, and rules can only look up
+                    // keys. That roster has to come from an endpoint that
+                    // checks server-side.
+                    "$userId":
+                    {
+                        ".read": "auth != null && auth.uid == $userId",
+                        ".write": false
+                    }
+                }
+            }
+        },
+
+        // A group's Stripe account id and payout readiness. The app never reads
+        // this directly -- it asks the payoutAccountStatus endpoint, which
+        // checks the caller is an admin and asks Stripe rather than trusting
+        // what we last stored. So nothing here is open to a client.
+        "connect_accounts":
+        {
+            ".read": false,
+            ".write": false
         }
     }
 }
